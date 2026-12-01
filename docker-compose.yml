@@ -17,6 +17,19 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+  etl:
+    build: ./etl
+    container_name: alfa_etl
+    env_file: .env
+    environment:
+      DB_HOST: db
+      DATA_DIR: /data
+    volumes:
+      - ${ALFA_PATH}:/data:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["etl"]
 
 volumes:
   pgdata:
