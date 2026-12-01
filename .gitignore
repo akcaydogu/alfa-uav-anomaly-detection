@@ -1,0 +1,13 @@
+.env
+
+__pycache__/
+*.pyc
+*.joblib
+
+*.pkl
+*.joblib
+
+.vscode/
+.idea/
+.DS_Store
+processed/
