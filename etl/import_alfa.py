@@ -46,6 +46,56 @@ MERGE_TOLERANCE_NS = 1_000_000_000           # ignore values older than 1 second
 
 SKIP_SUFFIX = "no_ground_truth"
 
+TELEMETRY_COLUMNS = [
+    "ts", "t_rel",
+    "roll_cmd", "roll_meas", "pitch_cmd", "pitch_meas",
+    "yaw_cmd", "yaw_meas", "airspeed_cmd", "airspeed_meas",
+    "alt_error", "aspd_error", "xtrack_error",
+    "vel_x", "vel_y", "vel_z",
+    "throttle", "groundspeed", "climb", "rel_alt",
+    "is_failure",
+]
+
+def insert_flight(conn, info, telemetry):
+    """Inserts one row into flights and returns the new flight_id."""
+    failure_start = None
+    if info["failure_start_ns"] is not None:
+        failure_start = pd.to_datetime(info["failure_start_ns"], unit="ns", utc=True)
+
+    row = conn.execute(
+        """
+        INSERT INTO flights (sequence_name, failure_type, failed_surface, emr_traj,
+                             start_time, end_time, failure_start_time,
+                             duration_s, sample_count)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING flight_id
+        """,
+        (
+            info["sequence_name"],
+            info["failure_type"],
+            info["failed_surface"],
+            info["emr_traj"],
+            telemetry["ts"].iloc[0],
+            telemetry["ts"].iloc[-1],
+            failure_start,
+            float(telemetry["t_rel"].iloc[-1]),
+            len(telemetry),
+        ),
+    ).fetchone()
+    return row[0]
+
+
+def copy_telemetry(conn, flight_id, telemetry):
+    """Bulk-loads one flight's telemetry with COPY."""
+    data = telemetry[TELEMETRY_COLUMNS]
+    data = data.astype(object).where(data.notna(), None)   # NaN -> None (SQL NULL)
+
+    columns = ", ".join(["flight_id", *TELEMETRY_COLUMNS])
+    with conn.cursor() as cur:
+        with cur.copy(f"COPY telemetry ({columns}) FROM STDIN") as copy:
+            for row in data.itertuples(index=False, name=None):
+                copy.write_row((flight_id, *row))
+
 def read_topic(folder, topic, columns):
     """Reads one topic CSV, keeps only the needed columns and renames them."""
     path = folder / f"{folder.name}-{topic}.csv"
@@ -144,40 +194,33 @@ def main():
     folders = sorted(p for p in DATA_DIR.iterdir() if p.is_dir())
     print(f"Found {len(folders)} flight folders in {DATA_DIR}")
 
-    flights = []
-    for folder in folders:
-        if folder.name.endswith(SKIP_SUFFIX):
-            print(f"SKIP {folder.name}")
-            continue
+    with psycopg.connect(DB_DSN, autocommit=True) as conn:
+        conn.execute("TRUNCATE flights RESTART IDENTITY CASCADE")
+        print("Tables cleared\n")
 
-        info = parse_flight_folder(folder)
-        flights.append(info)
+        loaded = 0
+        for folder in folders:
+            if folder.name.endswith(SKIP_SUFFIX):
+                print(f"SKIP {folder.name}")
+                continue
 
-        telemetry = build_telemetry(folder, info["failure_start_ns"])
+            info = parse_flight_folder(folder)
+            telemetry = build_telemetry(folder, info["failure_start_ns"])
 
-        duration = telemetry["t_rel"].iloc[-1]
-        failure_ratio = telemetry["is_failure"].mean() * 100
-        null_cells = int(telemetry.isna().sum().sum())
+            with conn.transaction():
+                flight_id = insert_flight(conn, info, telemetry)
+                copy_telemetry(conn, flight_id, telemetry)
 
-        print(f"{info['failure_type']:<22} rows={len(telemetry):>5} "
-              f"dur={duration:6.1f}s failure={failure_ratio:5.1f}% "
-              f"nulls={null_cells:>4} "
-              f"{telemetry['ts'].iloc[0]:%Y-%m-%d %H:%M:%S} -> "
-              f"{telemetry['ts'].iloc[-1]:%H:%M:%S}")
+            loaded += 1
+            print(f"[{loaded:2d}] flight_id={flight_id:<3} "
+                  f"{info['failure_type']:<24} rows={len(telemetry)}")
 
+        conn.execute("ANALYZE flights")
+        conn.execute("ANALYZE telemetry")
 
-    print(f"\nParsed {len(flights)} flights")
-
-    for info in flights:
-        if info["failure_type"] != "none" and info["failure_start_ns"] is None:
-            print(f"WARNING: no failure start found for {info['sequence_name']}")
-
-    """with psycopg.connect(DB_DSN) as conn:
-        version = conn.execute("SELECT version()").fetchone()[0]
-        print(f"Connected: {version}")
-
-        count = conn.execute("SELECT COUNT(*) FROM flights").fetchone()[0]
-        print(f"Flights in database: {count}")"""
+        n_flights = conn.execute("SELECT COUNT(*) FROM flights").fetchone()[0]
+        n_rows = conn.execute("SELECT COUNT(*) FROM telemetry").fetchone()[0]
+        print(f"\nLoaded {n_flights} flights, {n_rows} telemetry rows")
 
 if __name__ == "__main__":
     main()
