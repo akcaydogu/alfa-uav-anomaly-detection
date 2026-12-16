@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ALFA UAV Anomaly Detection</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; background: #f4f5f7; color: #1f2933; }
+    header { background: #1f2933; color: #fff; padding: 16px 24px; }
+    header h1 { margin: 0; font-size: 20px; }
+    header p { margin: 4px 0 0; opacity: .7; font-size: 13px; }
+    main { padding: 24px; display: grid; gap: 24px; }
+    section { background: #fff; border-radius: 8px; padding: 16px 20px; box-shadow: 0 1px 3px rgba(0,0,0,.08); }
+    h2 { margin: 0 0 12px; font-size: 16px; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid #e4e7eb; }
+    #runs tbody tr { cursor: pointer; }
+    #runs tbody tr.active, #flights li.active { background: #e7f0ff; }
+    .grid { display: grid; grid-template-columns: 260px 1fr; gap: 24px; }
+    #flights { list-style: none; margin: 0; padding: 0; max-height: 520px; overflow-y: auto; }
+    #flights li { padding: 6px 8px; cursor: pointer; border-radius: 4px; font-size: 14px; }
+    #flights li:hover { background: #f0f2f5; }
+    .tag { font-size: 12px; color: #616e7c; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ALFA UAV Anomaly Detection</h1>
+    <p>PostgreSQL · scikit-learn · Flask · Docker</p>
+  </header>
+
+  <main>
+    <section>
+      <h2>Model runs <span class="tag">(click a row to select)</span></h2>
+      <table id="runs">
+        <thead>
+          <tr><th>Run</th><th>Algorithm</th><th>Accuracy</th><th>Precision</th><th>Recall</th><th>F1</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section class="grid">
+      <div>
+        <h2>Test flights <span class="tag" id="run-label"></span></h2>
+        <ul id="flights"></ul>
+      </div>
+      <div>
+        <h2 id="flight-title">Select a flight</h2>
+        <canvas id="scoreChart" height="110"></canvas>
+        <canvas id="sensorChart" height="110"></canvas>
+      </div>
+    </section>
+
+    <section>
+      <h2>Performance by failure type</h2>
+      <table id="byType">
+        <thead>
+          <tr><th>Failure type</th><th>Failure rows</th><th>Recall</th><th>False alarm rate</th></tr>
+        </thead>
+        <tbody></tbody>
+      </table>
+    </section>
+  </main>
+
+  <script>
+    let currentRun = null;
+    let scoreChart = null;
+    let sensorChart = null;
+
+    const pct = v => (v === null || v === undefined) ? "–" : (v * 100).toFixed(1) + "%";
+
+    async function getJSON(url) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`${url} -> ${res.status}`);
+      return res.json();
+    }
+
+    function cell(row, text) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      row.appendChild(td);
+    }
+
+    async function loadRuns() {
+      const runs = await getJSON("/api/runs");
+      const tbody = document.querySelector("#runs tbody");
+      tbody.innerHTML = "";
+
+      runs.forEach(run => {
+        const tr = document.createElement("tr");
+        tr.dataset.runId = run.run_id;
+        [run.run_id, run.algorithm, pct(run.accuracy), pct(run.precision_score),
+         pct(run.recall_score), pct(run.f1_score)].forEach(v => cell(tr, v));
+        tr.onclick = () => selectRun(run);
+        tbody.appendChild(tr);
+      });
+
+      const best = runs.find(r => r.algorithm === "RandomForest") || runs[0];
+      if (best) selectRun(best);
+    }
+
+    async function selectRun(run) {
+      currentRun = run;
+      document.querySelectorAll("#runs tbody tr").forEach(tr =>
+        tr.classList.toggle("active", Number(tr.dataset.runId) === run.run_id));
+      document.getElementById("run-label").textContent = `(run ${run.run_id}, ${run.algorithm})`;
+      await Promise.all([loadFlights(run), loadByType(run)]);
+    }
+
+    async function loadFlights(run) {
+      const flights = await getJSON(`/api/runs/${run.run_id}/flights`);
+      const ul = document.getElementById("flights");
+      ul.innerHTML = "";
+
+      flights.forEach(f => {
+        const li = document.createElement("li");
+        li.textContent = `#${f.flight_id}  ${f.failure_type}`;
+        li.onclick = () => showFlight(f, li);
+        ul.appendChild(li);
+      });
+
+      if (ul.firstChild) ul.firstChild.click();
+    }
+
+    async function loadByType(run) {
+      const rows = await getJSON(`/api/runs/${run.run_id}/by-failure-type`);
+      const tbody = document.querySelector("#byType tbody");
+      tbody.innerHTML = "";
+      rows.forEach(r => {
+        const tr = document.createElement("tr");
+        [r.failure_type, r.failure_rows, pct(r.recall), pct(r.false_alarm_rate)]
+          .forEach(v => cell(tr, v));
+        tbody.appendChild(tr);
+      });
+    }
+
+    function lineChart(canvasId, datasets, extraScales) {
+      return new Chart(document.getElementById(canvasId), {
+        type: "line",
+        data: { datasets },
+        options: {
+          animation: false,
+          parsing: false,
+          elements: { point: { radius: 0 } },
+          interaction: { mode: "index", intersect: false },
+          scales: {
+            x: { type: "linear", title: { display: true, text: "Time since start (s)" } },
+            ...extraScales,
+          },
+        },
+      });
+    }
+
+    async function showFlight(f, li) {
+      document.querySelectorAll("#flights li").forEach(e => e.classList.remove("active"));
+      li.classList.add("active");
+      document.getElementById("flight-title").textContent =
+        `Flight #${f.flight_id} — ${f.failure_type} (${f.duration_s.toFixed(0)} s)`;
+
+      const rows = await getJSON(`/api/runs/${currentRun.run_id}/flights/${f.flight_id}/telemetry`);
+      const points = key => rows.map(r => ({ x: r.t_rel, y: r[key] }));
+
+      if (scoreChart) scoreChart.destroy();
+      if (sensorChart) sensorChart.destroy();
+
+      scoreChart = lineChart("scoreChart", [
+        { label: "Predicted failure probability", data: points("score"),
+          borderColor: "#d9480f", borderWidth: 1.5 },
+        { label: "Actual failure (ground truth)",
+          data: rows.map(r => ({ x: r.t_rel, y: r.is_failure ? 1 : 0 })),
+          borderColor: "#1c7ed6", borderWidth: 2, stepped: true },
+      ], { y: { min: 0, max: 1, title: { display: true, text: "Probability" } } });
+
+      sensorChart = lineChart("sensorChart", [
+        { label: "Throttle", data: points("throttle"),
+          borderColor: "#2f9e44", borderWidth: 1.5, yAxisID: "y" },
+        { label: "Altitude error (m)", data: points("alt_error"),
+          borderColor: "#7048e8", borderWidth: 1.5, yAxisID: "y1" },
+      ], {
+        y:  { title: { display: true, text: "Throttle" } },
+        y1: { position: "right", grid: { drawOnChartArea: false },
+              title: { display: true, text: "Altitude error (m)" } },
+      });
+    }
+
+    loadRuns().catch(err => {
+      document.querySelector("main").insertAdjacentHTML("afterbegin",
+        `<section style="color:#c92a2a">Error: ${err.message}</section>`);
+    });
+  </script>
+</body>
+</html>

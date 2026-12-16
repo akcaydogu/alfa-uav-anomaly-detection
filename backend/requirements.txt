@@ -1,0 +1,4 @@
+flask
+gunicorn
+psycopg==3.3.9
+psycopg-binary==3.3.9
