@@ -26,7 +26,70 @@ FAILURE_ALIASES = {
     "left_aileron+right_aileron": "both_ailerons",
 }
 
+TOPICS = {
+    "mavros-nav_info-roll":     {"field.commanded": "roll_cmd",     "field.measured": "roll_meas"},
+    "mavros-nav_info-pitch":    {"field.commanded": "pitch_cmd",    "field.measured": "pitch_meas"},
+    "mavros-nav_info-yaw":      {"field.commanded": "yaw_cmd",      "field.measured": "yaw_meas"},
+    "mavros-nav_info-airspeed": {"field.commanded": "airspeed_cmd", "field.measured": "airspeed_meas"},
+    "mavros-nav_info-errors":   {"field.alt_error": "alt_error",
+                                 "field.aspd_error": "aspd_error",
+                                 "field.xtrack_error": "xtrack_error"},
+    "mavros-nav_info-velocity": {"field.meas_x": "vel_x", "field.meas_y": "vel_y", "field.meas_z": "vel_z"},
+    "mavros-vfr_hud":           {"field.throttle": "throttle",
+                                 "field.groundspeed": "groundspeed",
+                                 "field.climb": "climb"},
+    "mavros-global_position-rel_alt": {"field.data": "rel_alt"},
+}
+
+BASE_TOPIC = "mavros-nav_info-roll"          # the "clock" every other topic is aligned to
+MERGE_TOLERANCE_NS = 1_000_000_000           # ignore values older than 1 second
+
 SKIP_SUFFIX = "no_ground_truth"
+
+def read_topic(folder, topic, columns):
+    """Reads one topic CSV, keeps only the needed columns and renames them."""
+    path = folder / f"{folder.name}-{topic}.csv"
+    if not path.exists():
+        return None
+
+    df = pd.read_csv(path, usecols=["%time", *columns.keys()])
+    df = df.rename(columns={"%time": "time_ns", **columns})
+    return df.sort_values("time_ns")
+
+
+def build_telemetry(folder, failure_start_ns):
+    """Aligns all topics to the base topic's timestamps."""
+    data = read_topic(folder, BASE_TOPIC, TOPICS[BASE_TOPIC])
+    if data is None:
+        raise FileNotFoundError(f"Base topic missing in {folder.name}")
+
+    for topic, columns in TOPICS.items():
+        if topic == BASE_TOPIC:
+            continue
+
+        df = read_topic(folder, topic, columns)
+        if df is None:
+            print(f"  missing topic {topic}, filling with NULL")
+            for col in columns.values():
+                data[col] = float("nan")
+            continue
+
+        data = pd.merge_asof(
+            data, df,
+            on="time_ns",
+            direction="backward",
+            tolerance=MERGE_TOLERANCE_NS,
+        )
+
+    data["ts"] = pd.to_datetime(data["time_ns"], unit="ns", utc=True)
+    data["t_rel"] = (data["time_ns"] - data["time_ns"].iloc[0]) / 1e9
+
+    if failure_start_ns is None:
+        data["is_failure"] = False
+    else:
+        data["is_failure"] = data["time_ns"] >= failure_start_ns
+
+    return data
 
 def parse_failure_type(desc):
     """'engine_failure_with_emr_traj' -> ('engine', True)"""
@@ -90,9 +153,18 @@ def main():
         info = parse_flight_folder(folder)
         flights.append(info)
 
-        start = info["failure_start_ns"] or "-"
-        print(f"{info['failure_type']:<30} {info['failed_surface']:<16} "
-              f"emr={str(info['emr_traj']):<5} start={start}")
+        telemetry = build_telemetry(folder, info["failure_start_ns"])
+
+        duration = telemetry["t_rel"].iloc[-1]
+        failure_ratio = telemetry["is_failure"].mean() * 100
+        null_cells = int(telemetry.isna().sum().sum())
+
+        print(f"{info['failure_type']:<22} rows={len(telemetry):>5} "
+              f"dur={duration:6.1f}s failure={failure_ratio:5.1f}% "
+              f"nulls={null_cells:>4} "
+              f"{telemetry['ts'].iloc[0]:%Y-%m-%d %H:%M:%S} -> "
+              f"{telemetry['ts'].iloc[-1]:%H:%M:%S}")
+
 
     print(f"\nParsed {len(flights)} flights")
 
