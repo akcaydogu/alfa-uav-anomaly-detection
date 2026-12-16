@@ -40,7 +40,7 @@ CREATE TABLE IF NOT EXISTS telemetry (
     vel_x        REAL,      vel_y REAL, vel_z REAL,
 
     -- HUD values and relative altitude
-    thorttle     REAL,
+    throttle     REAL,
     groundspeed  REAL,
     climb        REAL,
     rel_alt      REAL,
