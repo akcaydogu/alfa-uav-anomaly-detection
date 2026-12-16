@@ -30,6 +30,16 @@ services:
       db:
         condition: service_healthy
     profiles: ["etl"]
+  ml:
+    build: ./ml
+    container_name: alfa_ml
+    env_file: .env
+    environment:
+      DB_HOST: db
+    depends_on:
+      db:
+        condition: service_healthy
+    profiles: ["ml"]
 
 volumes:
   pgdata:
