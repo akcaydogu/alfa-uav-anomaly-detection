@@ -56,7 +56,7 @@ CREATE TABLE IF NOT EXISTS model_runs (
     algorithm       TEXT       NOT NULL,
     params          JSONB,
     train_flights   INTEGER[],
-    test_flightst   INTEGER[],
+    test_flights   INTEGER[],
     accuracy        REAL,
     precision_score REAL,
     recall_score    REAL,
