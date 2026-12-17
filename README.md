@@ -125,43 +125,145 @@ The full schema is in [`db/init.sql`](db/init.sql).
 
 ## Quick start
 
-**1. Download the data.** Download `processed.zip` from
-[the ALFA dataset page](https://doi.org/10.1184/R1/12707963) and extract it into
-a `processed/` folder in the project root.
+### Prerequisites
 
-**2. Configure.**
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows / macOS)
+  or Docker Engine + Docker Compose v2 (Linux). Check with `docker compose version`.
+- Git
+- The ALFA dataset (see step 2)
+
+### 1. Clone
 
 ```bash
-cp .env.example .env    # edit the password if you like
+git clone https://github.com/akcaydogu/alfa-uav-anomaly-detection.git
+cd alfa-uav-anomaly-detection
 ```
 
-**3. Start the database and the dashboard.**
+> **Windows:** clone with `git clone -c core.autocrlf=input ...` so that files keep
+> Linux line endings inside the containers.
+
+### 2. Get the data
+
+Download `processed.zip` from [the ALFA dataset page](https://doi.org/10.1184/R1/12707963)
+and extract it into a `processed/` folder in the project root:
+
+```
+alfa-uav-anomaly-detection/
+├── processed/
+│   ├── carbonZ_2018-07-18-12-10-11_no_ground_truth/
+│   ├── carbonZ_2018-07-18-15-53-31_1_engine_failure/
+│   └── ...                       # 47 flight folders
+├── docker-compose.yml
+└── ...
+```
+
+The data is not part of this repository (it is ~1 GB and owned by CMU AirLab).
+
+### 3. Configure
 
 ```bash
+cp .env.example .env              # Windows PowerShell: Copy-Item .env.example .env
+```
+
+| Variable | Default | Used by |
+|---|---|---|
+| `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `admin` / `admin` / `alfa` | all services |
+| `PGADMIN_EMAIL` / `PGADMIN_PASSWORD` | `admin@example.com` / `admin` | pgAdmin login |
+| `ALFA_PATH` | `./processed` | ETL (mounted read-only at `/data`) |
+
+### 4. Run
+
+The services are split into **profiles**: long-running services start with a plain
+`docker compose up`, one-off jobs and optional tools only start when their profile is
+requested.
+
+| Service | Profile | Type | Port | Description |
+|---|---|---|---|---|
+| `db` | – (always) | long-running | 5432 | PostgreSQL 19 |
+| `backend` | – (always) | long-running | 5000 | Flask API + dashboard |
+| `etl` | `etl` | one-off job | – | Loads CSV files into PostgreSQL |
+| `ml` | `ml` | one-off job | – | Trains models, writes results to PostgreSQL |
+| `pgadmin` | `tools` | long-running | 5050 | Database admin UI (optional) |
+
+Run these **in order** the first time:
+
+```bash
+# 1. Database + dashboard
 docker compose up -d --build
+
+# 2. Load the data (about 1 minute)
+#    expected: "Loaded 46 flights, 91024 telemetry rows"
+docker compose --profile etl run --rm --build etl
+
+# 3. Train the models and store predictions (about 1 minute)
+docker compose --profile ml run --rm --build ml
+
+# 4. (optional) pgAdmin
+docker compose --profile tools up -d pgadmin
 ```
 
-**4. Load the data (ETL) and train the models.**
+### 5. Open
+
+| URL | What |
+|---|---|
+| http://localhost:5000 | Dashboard |
+| http://localhost:5000/api/health | API health check |
+| http://localhost:5050 | pgAdmin (log in with `PGADMIN_EMAIL` / `PGADMIN_PASSWORD`) |
+
+To connect pgAdmin to the database: **Servers → Register → Server**, then on the
+*Connection* tab use host **`db`** (the Compose service name, *not* `localhost`),
+port `5432`, database `alfa`, and the PostgreSQL user and password from `.env`.
+
+### Everyday commands
 
 ```bash
-docker compose --profile etl run --rm --build etl
-docker compose --profile ml  run --rm --build ml
+docker compose --profile tools ps        # list running services
+docker compose logs -f backend           # follow the logs of a service
+docker compose down                      # stop everything (data is kept)
+docker compose up -d                     # start again
+docker compose exec db psql -U admin -d alfa   # SQL shell
 ```
 
-**5. Open** http://localhost:5000
+### Reset
+
+```bash
+docker compose --profile tools down -v   # removes containers AND volumes: all data is lost
+```
+
+`db/init.sql` runs only when the database volume is empty, so after changing the
+schema run the reset above and repeat steps 1–3.
+
+### Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `port is already allocated` on 5432 | Another PostgreSQL is running on the host. Change `"5432:5432"` to `"5433:5432"` in `docker-compose.yml` (containers still use `db:5432`). |
+| `no such service: pgadmin` / `etl` / `ml` | Add the profile flag, e.g. `--profile tools`. |
+| ETL prints `Found 0 flight folders` | `processed/` is missing or nested twice (`processed/processed/...`). |
+| pgAdmin: `failed to resolve host 'db'` or connection refused on `localhost` | Start pgAdmin from this Compose file and use host `db`. |
+| Dashboard shows no model runs | Run step 3 (ML). Re-running ETL clears old predictions, so run ML after every ETL run. |
 
 ## Project structure
 
 ```
 .
-├── docker-compose.yml
-├── .env.example
-├── db/init.sql            # database schema
-├── etl/import_alfa.py     # CSV -> PostgreSQL
-├── ml/train.py            # PostgreSQL -> model -> PostgreSQL
-└── backend/
-    ├── app.py             # REST API
-    └── static/index.html  # dashboard
+├── docker-compose.yml       # all services and profiles
+├── .env.example             # configuration template (copy to .env)
+├── db/
+│   └── init.sql             # database schema (runs on first start)
+├── etl/
+│   ├── Dockerfile
+│   └── import_alfa.py       # CSV -> PostgreSQL
+├── ml/
+│   ├── Dockerfile
+│   └── train.py             # PostgreSQL -> models -> PostgreSQL
+├── backend/
+│   ├── Dockerfile
+│   ├── app.py               # REST API (Flask + gunicorn)
+│   └── static/
+│       ├── index.html       # dashboard
+│       └── chart.umd.min.js # Chart.js (bundled, works offline)
+└── docs/                    # diagram images
 ```
 
 ## API
